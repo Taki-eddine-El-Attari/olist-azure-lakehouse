@@ -1,0 +1,28 @@
+{
+	"name": "tr_daily",
+	"properties": {
+		"annotations": [],
+		"runtimeState": "Stopped",
+		"pipelines": [
+			{
+				"pipelineReference": {
+					"referenceName": "pl_olist_daily",
+					"type": "PipelineReference"
+				},
+				"parameters": {
+					"runDate": "@formatDateTime(trigger().scheduledTime, 'yyyy-MM-dd')",
+					"expectedFileCount": 9
+				}
+			}
+		],
+		"type": "ScheduleTrigger",
+		"typeProperties": {
+			"recurrence": {
+				"frequency": "Day",
+				"interval": 1,
+				"startTime": "2026-10-31T15:17:00",
+				"timeZone": "Greenwich Standard Time"
+			}
+		}
+	}
+}
