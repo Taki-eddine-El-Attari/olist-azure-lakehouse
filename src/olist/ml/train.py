@@ -1,8 +1,9 @@
 """Train late-delivery models, compare them in MLflow, register the best one as `champion` (ADR-010).
 
-The champion is chosen by a rolling backtest before the test period; the test period is only read for the
-final report. The final model is fitted on everything before the test, its threshold set on the backtest's
-out-of-fold predictions.
+The champion is chosen by a rolling backtest before the test period, training each fold only on outcomes
+observable at that month's cutoff. The final model is fitted on pre-test orders delivered before the cutoff,
+its threshold set on the backtest's out-of-fold predictions. The test period is used once, for the report
+(the original test was already exposed by an earlier iteration, noted in ADR-012).
 """
 
 from pathlib import Path
@@ -22,7 +23,17 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
 from olist.config import ON_DATABRICKS
-from olist.ml.features import CATEGORICAL, FEATURES, NUMERIC, backtest_folds, load, split
+from olist.ml.features import (
+    BASE_NUMERIC,
+    CATEGORICAL,
+    FEATURES,
+    NUMERIC,
+    TEST_START,
+    backtest_folds,
+    load,
+    observable,
+    split,
+)
 from olist.spark import get_spark
 
 EXPERIMENT = "/Shared/olist_late_delivery" if ON_DATABRICKS else "olist_late_delivery"
@@ -50,13 +61,13 @@ class KmPerPromisedDay:
 
 def logistic():
     pre = ColumnTransformer([
-        ("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), NUMERIC),
+        ("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), BASE_NUMERIC),
         ("cat", OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=50), CATEGORICAL),
     ])
     return make_pipeline(pre, LogisticRegression(class_weight="balanced", max_iter=2000))
 
 
-def lightgbm(scale_pos_weight: float = 1.0, numeric: list[str] = NUMERIC):
+def lightgbm(scale_pos_weight: float = 1.0, numeric: list[str] = BASE_NUMERIC):
     # Categories → integer codes; -1 (unseen or missing) is read as missing by LightGBM.
     pre = ColumnTransformer([
         ("num", "passthrough", numeric),
@@ -86,6 +97,38 @@ def metrics(y, score, threshold) -> dict[str, float]:
     return {k: float(v) for k, v in m.items()}
 
 
+def bootstrap_intervals(y, score, baseline=None, n_boot: int = 1000, seed: int = 42) -> dict[str, float]:
+    """Percentile bootstrap over test orders: PR-AUC interval, and paired gap interval vs the baseline."""
+    y, score = np.asarray(y, dtype=bool), np.asarray(score, dtype=float)
+    base = None if baseline is None else np.asarray(baseline, dtype=float)
+    rng = np.random.default_rng(seed)
+    pr, gap = [], []
+    for _ in range(n_boot):
+        idx = rng.integers(0, len(y), len(y))
+        yb = y[idx]
+        if not yb.any():
+            continue
+        ap = average_precision_score(yb, score[idx])
+        pr.append(ap)
+        if base is not None:
+            gap.append(ap - average_precision_score(yb, base[idx]))
+    out = {"pr_auc_ci_low": float(np.percentile(pr, 2.5)),
+           "pr_auc_ci_high": float(np.percentile(pr, 97.5))}
+    if base is not None:
+        out["pr_auc_gap_ci_low"] = float(np.percentile(gap, 2.5))
+        out["pr_auc_gap_ci_high"] = float(np.percentile(gap, 97.5))
+    return out
+
+
+def top_k_value(y, score, fraction: float) -> dict[str, float]:
+    """Business view: share of late orders caught and precision when contacting the riskiest `fraction`."""
+    y = np.asarray(y, dtype=bool)
+    k = max(1, int(round(len(y) * fraction)))
+    top = np.argsort(-np.asarray(score, dtype=float), kind="stable")[:k]
+    caught = int(y[top].sum())
+    return {"late_caught": caught / max(int(y.sum()), 1), "precision": caught / k}
+
+
 def candidates(y_train) -> dict:
     """Fresh, unfitted models (called once per backtest fold and once for the final fit)."""
     return {
@@ -93,7 +136,8 @@ def candidates(y_train) -> dict:
         "logistic_regression": logistic(),
         "lightgbm": lightgbm(),
         "lightgbm_weighted": lightgbm(scale_pos_weight=float((~y_train).sum() / y_train.sum())),
-        "lightgbm_no_recent": lightgbm(numeric=[c for c in NUMERIC if c != "recent_late_rate_30d"]),
+        "lightgbm_no_recent": lightgbm(numeric=[c for c in BASE_NUMERIC if c != "recent_late_rate_30d"]),
+        "lightgbm_region_recent": lightgbm(numeric=NUMERIC),
     }
 
 
@@ -130,20 +174,34 @@ def run(df: pd.DataFrame) -> pd.DataFrame:
     lifts, oof = backtest(df)
     print(lifts.round(2).to_string())
     parts = split(df)
-    X = {p: d[FEATURES] for p, d in parts.items()}
-    y = {p: labels(d) for p, d in parts.items()}
+    train = observable(parts["fit"], TEST_START)  # no post-cutoff delivery outcomes in the final fit
+    X = {"fit": train[FEATURES], "test": parts["test"][FEATURES]}
+    y = {"fit": labels(train), "test": labels(parts["test"])}
 
     mlflow.set_experiment(EXPERIMENT)
-    rows = []
+    rows, test_scores = [], {}
     for name, model in candidates(y["fit"]).items():
         with mlflow.start_run(run_name=name) as active:
-            fit(name, model, X["fit"], y["fit"])  # same recipe as each backtest fold: all the past
+            fit(name, model, X["fit"], y["fit"])  # same recipe as each backtest fold: all observable past
             threshold = best_threshold(*oof[name])
-            result = {f"test_{k}": v for k, v in metrics(y["test"], model.predict_proba(X["test"])[:, 1],
-                                                          threshold).items()}
+            test_score = model.predict_proba(X["test"])[:, 1]
+            test_scores[name] = test_score
+            result = {f"test_{k}": v for k, v in metrics(y["test"], test_score, threshold).items()}
             result["backtest_lift"] = float(lifts[name].mean())
             result["backtest_wins"] = float((lifts[name] > lifts["baseline_rule"]).sum())
             result["backtest_pr_auc"] = float(average_precision_score(*oof[name]))
+            baseline = test_scores.get("baseline_rule")
+            if name == "baseline_rule":
+                result.update({"test_pr_auc_gap_vs_rule": 0.0, "test_pr_auc_gap_ci_low": 0.0,
+                               "test_pr_auc_gap_ci_high": 0.0})
+                result.update({f"test_{k}": v for k, v in bootstrap_intervals(y["test"], test_score).items()})
+            else:
+                result["test_pr_auc_gap_vs_rule"] = result["test_pr_auc"] - average_precision_score(
+                    y["test"], baseline)
+                result.update({f"test_{k}": v for k, v in bootstrap_intervals(
+                    y["test"], test_score, baseline).items()})
+            for label, fraction in [("5pct", 0.05), ("10pct", 0.10)]:
+                result.update({f"test_{k}_{label}": v for k, v in top_k_value(y["test"], test_score, fraction).items()})
             mlflow.log_params({"model": name, "threshold": threshold, "features": ",".join(FEATURES),
                                "test_start": "2018-06-01", "backtest_months": ",".join(lifts.index),
                                **{f"{p}_rows": len(X[p]) for p in X}})
@@ -178,8 +236,10 @@ def register_champion(results: pd.DataFrame) -> int:
 def main() -> pd.DataFrame:
     setup_mlflow()
     results = run(load(get_spark("olist-ml-train")))
-    cols = ["model", "backtest_lift", "backtest_wins", "test_pr_auc", "test_late_rate", "test_roc_auc",
-            "test_precision", "test_recall", "threshold"]
+    cols = ["model", "backtest_lift", "backtest_wins", "test_pr_auc", "test_pr_auc_ci_low", "test_pr_auc_ci_high",
+            "test_pr_auc_gap_vs_rule", "test_pr_auc_gap_ci_low", "test_pr_auc_gap_ci_high",
+            "test_capture_5pct", "test_capture_10pct", "test_precision_5pct", "test_precision_10pct",
+            "test_late_rate", "threshold"]
     print(results[cols].round(3).to_string(index=False))
     register_champion(results)
     return results

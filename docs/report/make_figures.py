@@ -16,7 +16,7 @@ from matplotlib.patches import FancyBboxPatch  # noqa: E402
 from matplotlib.ticker import FuncFormatter  # noqa: E402
 from sklearn.metrics import average_precision_score, precision_recall_curve  # noqa: E402
 
-from olist.ml.features import CATEGORICAL, FEATURES, load, split  # noqa: E402
+from olist.ml.features import CATEGORICAL, FEATURES, TEST_START, load, observable, split  # noqa: E402
 from olist.ml.train import backtest, candidates, fit, labels  # noqa: E402
 from olist.spark import get_spark  # noqa: E402
 
@@ -159,10 +159,11 @@ def main():
     lifts, _ = backtest(df)
     backtest_lift(lifts)
     parts = split(df)
-    y_fit, y_test = labels(parts["fit"]), labels(parts["test"])
+    train = observable(parts["fit"], TEST_START)
+    y_fit, y_test = labels(train), labels(parts["test"])
     scores, models = {}, {}
     for name, model in candidates(y_fit).items():
-        models[name] = fit(name, model, parts["fit"][FEATURES], y_fit)
+        models[name] = fit(name, model, train[FEATURES], y_fit)
         scores[name] = models[name].predict_proba(parts["test"][FEATURES])[:, 1]
     pr_curves(y_test, scores)
     importance(models["lightgbm_no_recent"])

@@ -7,8 +7,10 @@ from olist.ml.features import (
     build_features,
     dataset_label,
     haversine_km,
+    observable,
     prior_history,
     recent_late_rate,
+    recent_late_rate_by,
 )
 
 T = pd.Timestamp
@@ -47,6 +49,31 @@ def test_recent_late_rate_uses_the_30_days_before_purchase_only():
     assert np.isnan(rates[1])  # nothing delivered yet
 
 
+def test_observable_drops_outcomes_delivered_after_the_cutoff():
+    df = pd.DataFrame({
+        "order_id": ["a", "b", "c"],
+        "delivered_ts": [T("2018-05-20"), T("2018-06-02"), pd.NaT],
+        "is_late": [False, True, None],
+    })
+    kept = observable(df, T("2018-06-01"))
+    assert kept["order_id"].tolist() == ["a"]
+
+
+def test_recent_late_rate_by_uses_only_completed_deliveries_in_the_same_state():
+    outcomes = pd.DataFrame({
+        "order_id": ["a", "b", "c", "d"],
+        "customer_state": ["SP", "SP", "RJ", "SP"],
+        "delivered_ts": [T("2018-01-05"), T("2018-01-20"), T("2018-01-10"), T("2018-02-10")],
+        "is_late": [True, False, True, True],
+    })
+    rates = recent_late_rate_by(
+        pd.Series([T("2018-02-05"), T("2018-02-05")]),
+        pd.Series(["SP", "RJ"]), outcomes, by="customer_state",
+    )
+    assert rates[0] == pytest.approx(0.5)  # SP: a (late) and b (on time); d is after the purchase
+    assert rates[1] == pytest.approx(1.0)  # RJ: only c
+
+
 def test_dataset_label_is_temporal_and_skips_unlabeled():
     df = pd.DataFrame({
         "purchase_ts": [T("2018-05-31 23:59"), T("2018-06-01"), T("2018-07-01")],
@@ -61,10 +88,12 @@ def test_backtest_folds_train_on_the_past_and_stop_before_test():
         "purchase_ts": pd.date_range("2017-01-01", "2018-08-31", freq="7D"),
         "order_status": "delivered", "is_late": False,
     })
+    df["delivered_ts"] = df["purchase_ts"] + pd.Timedelta(days=10)
     folds = backtest_folds(df)
     assert len(folds) == 8
     for train, month in folds:
         assert train["purchase_ts"].max() < month["purchase_ts"].min()
+        assert train["delivered_ts"].max() < month["purchase_ts"].min()
         assert month["purchase_ts"].max() < T("2018-06-01")
 
 
@@ -102,3 +131,4 @@ def test_build_features_one_row_per_order_with_main_item():
     assert o1["estimated_days"] == pytest.approx(10.0)
     assert o1["weight_g"] == 300 and o1["freight_ratio"] == pytest.approx(0.1)
     assert df.loc["o2", "seller_state"] == "unknown"  # undelivered order without items is kept for scoring
+    assert "region_recent_late_rate_30d" in df.columns

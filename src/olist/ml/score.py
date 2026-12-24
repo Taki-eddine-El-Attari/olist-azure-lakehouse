@@ -7,6 +7,7 @@ from mlflow import MlflowClient
 
 from olist.config import write_table
 from olist.ml.features import FEATURES, dataset_label, load
+from olist.ml.monitor import monthly_drift
 from olist.ml.train import MODEL_NAME, setup_mlflow
 from olist.spark import get_spark
 
@@ -29,9 +30,14 @@ def main() -> pd.DataFrame:
     champion = MlflowClient().get_model_version_by_alias(MODEL_NAME, "champion")
     model = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@champion")
     spark = get_spark("olist-ml-score")
-    predictions = score(load(spark), model, float(champion.tags["threshold"]), int(champion.version))
+    features = load(spark)
+    predictions = score(features, model, float(champion.tags["threshold"]), int(champion.version))
     write_table(spark.createDataFrame(predictions), "gold", "fact_late_predictions")
+    monitoring = monthly_drift(features, predictions)
+    write_table(spark.createDataFrame(monitoring), "gold", "model_monitoring")
     print(predictions.groupby("dataset")["predicted_late"].agg(["count", "mean"]).round(3).to_string())
+    print(monitoring[["month", "orders", "late_rate", "mean_predicted_risk", "predicted_late_rate"]]
+          .tail(12).round(3).to_string(index=False))
     return predictions
 
 
